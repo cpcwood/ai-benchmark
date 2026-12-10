@@ -2,10 +2,20 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
-SESSION_TIMEOUT_SECONDS = 1200
+from bench import timeline
+
+OUTPUT_FLAGS = [
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+]
+SUSPENDED_LIMIT_MS = 1000
 ISOLATION_FLAGS = [
     "--setting-sources",
     "project,local",
@@ -21,6 +31,13 @@ class Session:
     isolated: bool
 
 
+@dataclass(frozen=True)
+class Request:
+    prompt: str
+    flags: list[str]
+    timeout_seconds: int
+
+
 def version() -> str:
     completed = subprocess.run(
         ["claude", "--version"], capture_output=True, text=True, check=True
@@ -28,52 +45,62 @@ def version() -> str:
     return completed.stdout.split()[0]
 
 
-def run(prompt: str, session: Session, flags: list[str], cwd: Path) -> dict:
-    command = ["claude", "-p", prompt, "--model", session.model]
+def run(request: Request, session: Session, cwd: Path) -> dict:
+    command = ["claude", "-p", request.prompt, "--model", session.model]
     command += ["--effort", session.effort, "--no-session-persistence"]
-    command += ["--output-format", "json", *flags]
+    command += [*OUTPUT_FLAGS, *request.flags]
     if session.isolated:
         command += ISOLATION_FLAGS
-    try:
-        completed = subprocess.run(
-            command,
-            check=False,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=SESSION_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
-        return {"error": "timeout"}
-    return to_record(completed.stdout)
-
-
-def to_record(stdout: str) -> dict:
-    try:
-        raw = json.loads(stdout)
-    except json.JSONDecodeError:
-        return {"error": "unparseable_output"}
-    usage = raw.get("usage") or {}
-    models = raw.get("modelUsage") or {}
-    details = usage.get("output_tokens_details") or {}
+    clock_started = time.time()
+    events, wall_ms, timed_out = _events(command, cwd, request.timeout_seconds)
+    # The monotonic clock stops while the machine sleeps and the wall clock does not.
+    suspended_ms = max(0, round((time.time() - clock_started) * 1000) - wall_ms)
+    parsed = timeline.parse(events)
     return {
-        "error": raw.get("subtype") if raw.get("is_error") else None,
-        "models_reported": sorted(models),
-        "providers": sorted({m.get("provider") for m in models.values()} - {None}),
-        "speed": usage.get("speed"),
-        "duration_ms": raw.get("duration_ms"),
-        "duration_api_ms": raw.get("duration_api_ms"),
-        "ttft_stream_ms": raw.get("ttft_stream_ms"),
-        "time_to_request_ms": raw.get("time_to_request_ms"),
-        "num_turns": raw.get("num_turns"),
-        "input_tokens": _input_tokens(usage),
-        "output_tokens": usage.get("output_tokens"),
-        "thinking_tokens": details.get("thinking_tokens"),
-        "permission_denials": len(raw.get("permission_denials") or []),
-        "cost_usd": raw.get("total_cost_usd"),
+        "error": _error(parsed["cli"], timed_out, suspended_ms),
+        "harness_wall_ms": wall_ms,
+        "suspended_ms": suspended_ms,
+        **parsed,
     }
 
 
-def _input_tokens(usage: dict) -> int:
-    keys = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-    return sum(usage.get(key) or 0 for key in keys)
+def _events(command: list[str], cwd: Path, timeout_seconds: int) -> tuple:
+    started = time.monotonic()
+    events = []
+    process = subprocess.Popen(
+        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+    )
+    timer = threading.Timer(timeout_seconds, process.kill)
+    timer.start()
+    with process:
+        for line in process.stdout:
+            event = _decode(line)
+            if event:
+                events.append((_elapsed_ms(started), event))
+    timed_out = not timer.is_alive()
+    timer.cancel()
+    return events, _elapsed_ms(started), timed_out
+
+
+def _elapsed_ms(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
+
+
+def _decode(line: str) -> dict | None:
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def _error(cli: dict, timed_out: bool, suspended_ms: int) -> str | None:
+    if suspended_ms > SUSPENDED_LIMIT_MS:
+        return "suspended"
+    if timed_out:
+        return "timeout"
+    if not cli:
+        return "no_result"
+    if cli.get("is_error"):
+        return cli.get("terminal_reason") or cli.get("subtype")
+    return None

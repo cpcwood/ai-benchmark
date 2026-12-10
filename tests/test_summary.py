@@ -3,48 +3,83 @@ import unittest
 from bench import summary
 
 
-def run(duration_api_ms, output_tokens, **overrides):
+def run(benchmark, api_ms, **overrides):
     record = {
+        "benchmark": benchmark,
+        "task": "example",
         "model": "model-a",
         "effort": "high",
         "error": None,
-        "duration_ms": duration_api_ms + 100,
-        "duration_api_ms": duration_api_ms,
-        "ttft_stream_ms": 500,
-        "num_turns": 2,
-        "input_tokens": 1000,
-        "output_tokens": output_tokens,
-        "cost_usd": 0.5,
-        "passed": True,
+        "passed": 1,
+        "total": 1,
+        "cli": {
+            "duration_ms": api_ms + 500,
+            "duration_api_ms": api_ms,
+            "ttft_stream_ms": 500,
+            "num_turns": 2,
+            "total_cost_usd": 0.5,
+            "usage": {
+                "output_tokens": 100,
+                "output_tokens_details": {"thinking_tokens": 25},
+            },
+        },
+        "turns": [
+            {
+                "request_ms": 80,
+                "cli_ttft_ms": 700,
+                "end_ms": 1000,
+                "blocks": [{"result_ms": 900}, {"result_ms": 1300}],
+            },
+            {"request_ms": 1400, "cli_ttft_ms": 900, "end_ms": 2000, "blocks": []},
+        ],
     }
     return {**record, **overrides}
 
 
-class TokensPerSecondTest(unittest.TestCase):
-    def test_divides_output_tokens_by_api_seconds(self):
-        self.assertEqual(summary.tokens_per_second(run(2000, 100)), 50)
+class MetricTest(unittest.TestCase):
+    def test_stream_rate_counts_time_after_the_first_token(self):
+        self.assertEqual(summary.stream_rate(run("stream", 2000)), 50)
+
+    def test_model_rate_divides_by_api_time(self):
+        self.assertEqual(summary.model_rate(run("tasks", 4000)), 25)
+
+    def test_tool_time_is_the_wait_for_the_last_tool_result_after_each_turn(self):
+        self.assertEqual(summary.tool_s(run("tasks", 4000)), 0.3)
 
 
 class RenderTest(unittest.TestCase):
-    def test_reports_medians_per_model(self):
-        records = [run(1000, 100), run(2000, 100), run(4000, 100)]
+    def test_stream_row_reports_medians_and_range(self):
+        records = [run("stream", 1000), run("stream", 2000), run("stream", 4000)]
 
-        report = summary.render({"chip": "Example"}, records, [])
+        report = summary.render("title", {}, records)
 
-        self.assertIn(
-            "| model-a | high | 3/3 | 500 | 50.0 | 2.0 | 100 | 1000 |", report
-        )
+        row = "| model-a | high | 3/3 | 80 | 500 | 50.0 | 25 | 2.5 (1.5-4.5) |"
+        self.assertIn(row, report)
 
-    def test_leaves_failed_runs_out_of_medians_but_counts_them(self):
-        records = [run(2000, 100), run(9000, 1, error="timeout", passed=False)]
+    def test_task_row_leaves_failed_sessions_out_of_medians(self):
+        records = [run("tasks", 2000), run("tasks", 9000, error="timeout", passed=0)]
 
-        report = summary.render({}, [], records)
+        report = summary.render("title", {}, records)
 
-        self.assertIn(
-            "| model-a | high | 1/2 | 1/2 | 2.1 | 1.0 | 2 | 50.0 | 1.0 |", report
-        )
+        row = "| model-a | high | 1/2 | 1/2 | 2.5 (2.5-2.5) | 2.0 | 0.3 | 2 | 800 | 50.0 | 100 | 25 | 0.50 |"
+        self.assertIn(row, report)
+
+    def test_project_row_reports_share_of_cases_passed(self):
+        records = [
+            run("projects", 2000, passed=3, total=4),
+            run("projects", 2000, total=0),
+        ]
+
+        report = summary.render("title", {}, records)
+
+        self.assertIn("| example | model-a | high | 37.5% | 2/2 |", report)
 
     def test_shows_missing_environment_values_as_unknown(self):
-        report = summary.render({"network": None}, [], [])
+        report = summary.render("title", {"network": None}, [])
 
         self.assertIn("| network | unknown |", report)
+
+    def test_leaves_out_benchmarks_that_did_not_run(self):
+        report = summary.render("title", {}, [run("stream", 1000)])
+
+        self.assertNotIn("## Tasks", report)

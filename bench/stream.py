@@ -5,13 +5,16 @@ from pathlib import Path
 
 from bench import claude
 
-PROMPT = (
-    "Write an 800 word explanation of how TCP congestion control works, "
-    "covering slow start, congestion avoidance, fast retransmit and fast recovery."
+REQUEST = claude.Request(
+    prompt=(
+        "Write an 800 word explanation of how TCP congestion control works, "
+        "covering slow start, congestion avoidance, fast retransmit and fast recovery."
+    ),
+    flags=["--tools", ""],
+    timeout_seconds=600,
 )
-FLAGS = ["--tools", ""]
 
 
 def attempt(session: claude.Session) -> dict:
     with tempfile.TemporaryDirectory() as temporary:
-        return claude.run(PROMPT, session, FLAGS, Path(temporary))
+        return claude.run(REQUEST, session, Path(temporary))

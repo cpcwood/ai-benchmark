@@ -2,113 +2,145 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
 import sys
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
-from bench import claude, environment, exercises, stream, summary
+from bench import claude, environment, exercises, projects, stream, summary
 
 ROOT = Path(__file__).resolve().parent.parent
+CACHE = ROOT / ".cache"
 DEFAULT_MODELS = ["claude-opus-5-5", "claude-fable-5-2"]
-BENCHMARKS = ["stream", "tasks"]
+DEFAULT_EFFORTS = ["medium", "high"]
+BENCHMARKS = ["stream", "tasks", "projects"]
+SESSION_KEY = ("benchmark", "task", "model", "effort", "run")
 
 
 def main() -> None:
     arguments = _arguments()
-    output = ROOT / "results" / f"{_today()}_{arguments.label}"
-    if output.exists():
-        sys.exit(f"{output} already exists, choose another --label")
-    output.mkdir(parents=True)
-    machine = environment.collect(_manual_network(arguments))
-    machine["config"] = "as-configured" if arguments.as_configured else "isolated"
-    _write_json(output / "environment.json", machine)
-    for record in _records(arguments):
-        _append(output / f"{record['benchmark']}.jsonl", record)
+    output = _output(arguments)
+    machine = _machine(arguments, output / "environment.json")
+    records = [r for r in _read(output / "runs.jsonl") if not r.get("error")]
+    (output / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    _stay_awake()
+    done = {tuple(record[key] for key in SESSION_KEY) for record in records}
+    for record in _records(arguments, done):
+        records.append(record)
+        with (output / "runs.jsonl").open("a") as file:
+            file.write(json.dumps(record) + "\n")
         _progress(record)
-    stream_records = _read(output / "stream.jsonl")
-    task_records = _read(output / "tasks.jsonl")
-    report = summary.render(machine, stream_records, task_records)
+    report = summary.render(output.name.replace("_", ", "), machine, records)
     (output / "summary.md").write_text(report)
     print(report)
 
 
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python3 -m bench")
-    parser.add_argument("--label", required=True, help="names the result folder")
-    parser.add_argument("--models", nargs="+", default=DEFAULT_MODELS)
-    parser.add_argument("--effort", default="high")
-    parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument(
-        "--benchmarks", nargs="+", choices=BENCHMARKS, default=BENCHMARKS
+    add = parser.add_argument
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument(
+        "--label", help="names a new result folder; describe the machine"
     )
-    parser.add_argument("--exercises", nargs="+", default=exercises.DEFAULT_EXERCISES)
-    parser.add_argument("--as-configured", action="store_true")
-    parser.add_argument("--download-mbps", type=float)
-    parser.add_argument("--upload-mbps", type=float)
+    target.add_argument("--resume", type=Path, help="result folder to finish or repair")
+    add(
+        "--models",
+        nargs="+",
+        default=DEFAULT_MODELS,
+        help="as the CLI or gateway names them",
+    )
+    add("--efforts", nargs="+", default=DEFAULT_EFFORTS)
+    add("--runs", type=int, default=3, help="repeats per model and effort")
+    add("--benchmarks", nargs="+", choices=BENCHMARKS, default=BENCHMARKS)
+    add("--exercises", nargs="+", default=exercises.DEFAULT_EXERCISES)
+    names = list(projects.PROJECTS)
+    add("--projects", nargs="+", choices=names, default=names)
+    add(
+        "--as-configured",
+        action="store_true",
+        help="keep user settings, plugins, hooks, MCP",
+    )
+    add("--download-mbps", type=float, help="when the network cannot be measured")
+    add("--upload-mbps", type=float)
     return parser.parse_args()
 
 
-def _manual_network(arguments: argparse.Namespace) -> dict | None:
-    if arguments.download_mbps is None and arguments.upload_mbps is None:
-        return None
-    return {
-        "source": "manual",
-        "download_mbps": arguments.download_mbps,
-        "upload_mbps": arguments.upload_mbps,
-    }
+def _output(arguments: argparse.Namespace) -> Path:
+    if arguments.resume:
+        return arguments.resume.resolve(strict=True)
+    today = datetime.now(timezone.utc).date().isoformat()
+    output = ROOT / "results" / f"{today}_{arguments.label}"
+    if output.exists():
+        sys.exit(
+            f"{output} already exists, pass it to --resume or choose another --label"
+        )
+    output.mkdir(parents=True)
+    return output
 
 
-def _records(arguments: argparse.Namespace):
-    checkout = None
-    if "tasks" in arguments.benchmarks:
-        checkout = exercises.fetch(ROOT / ".cache")
-    # Models alternate inside each run so load at one time of day does not land on one model.
+def _machine(arguments: argparse.Namespace, path: Path) -> dict:
+    if path.exists():
+        return json.loads(path.read_text())
+    manual = None
+    if arguments.download_mbps is not None or arguments.upload_mbps is not None:
+        speeds = (arguments.download_mbps, arguments.upload_mbps)
+        manual = dict(
+            zip(("source", "download_mbps", "upload_mbps"), ("manual", *speeds))
+        )
+    machine = environment.collect(manual)
+    machine["config"] = "as-configured" if arguments.as_configured else "isolated"
+    path.write_text(json.dumps(machine, indent=2) + "\n")
+    return machine
+
+
+def _stay_awake() -> None:
+    if shutil.which("caffeinate"):
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+
+
+def _records(arguments: argparse.Namespace, done: set):
+    # Models and efforts alternate inside each run so load at one time of day is shared.
     for run in range(1, arguments.runs + 1):
         for model in arguments.models:
-            session = claude.Session(
-                model, arguments.effort, not arguments.as_configured
-            )
-            if "stream" in arguments.benchmarks:
-                yield _stamp("stream", run, session, stream.attempt(session))
-            for exercise in arguments.exercises if checkout else []:
-                result = exercises.attempt(checkout, exercise, session)
-                yield _stamp("tasks", run, session, result)
+            for effort in arguments.efforts:
+                session = claude.Session(model, effort, not arguments.as_configured)
+                for benchmark, task, attempt in _attempts(arguments):
+                    if (benchmark, task, model, effort, run) in done:
+                        continue
+                    hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
+                    stamp = dict(
+                        zip(SESSION_KEY, (benchmark, task, model, effort, run))
+                    )
+                    yield {**stamp, "hour_utc": hour, **attempt(session)}
 
 
-def _stamp(benchmark: str, run: int, session: claude.Session, record: dict) -> dict:
-    return {
-        "benchmark": benchmark,
-        "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "run": run,
-        "model": session.model,
-        "effort": session.effort,
-        **record,
-    }
-
-
-def _progress(record: dict) -> None:
-    fields = ("benchmark", "run", "model", "exercise", "passed", "duration_ms", "error")
-    shown = [f"{key}={record[key]}" for key in fields if record.get(key) is not None]
-    print(" ".join(shown), file=sys.stderr, flush=True)
-
-
-def _today() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
-
-
-def _write_json(path: Path, value: dict) -> None:
-    path.write_text(json.dumps(value, indent=2) + "\n")
-
-
-def _append(path: Path, record: dict) -> None:
-    with path.open("a") as file:
-        file.write(json.dumps(record) + "\n")
+def _attempts(arguments: argparse.Namespace):
+    if "stream" in arguments.benchmarks:
+        yield "stream", "", stream.attempt
+    if "tasks" in arguments.benchmarks:
+        for exercise in arguments.exercises:
+            yield "tasks", exercise, partial(exercises.attempt, CACHE, exercise)
+    if "projects" in arguments.benchmarks:
+        for name in arguments.projects:
+            yield "projects", name, partial(projects.attempt, CACHE, name)
 
 
 def _read(path: Path) -> list[dict]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def _progress(record: dict) -> None:
+    fields = (*SESSION_KEY, "passed", "total", "error")
+    shown = [
+        f"{key}={record[key]}" for key in fields if record.get(key) not in (None, "")
+    ]
+    shown.append(f"wall_ms={record['harness_wall_ms']}")
+    print(" ".join(shown), file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
