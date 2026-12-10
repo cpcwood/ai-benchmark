@@ -1,0 +1,26 @@
+{
+  "os": "macOS-26.6.2-arm64-arm-64bit",
+  "chip": "Apple M5",
+  "machine_model": "Mac17,2",
+  "cores": 10,
+  "performance_cores": 4,
+  "efficiency_cores": 6,
+  "memory_gb": 32,
+  "power": {
+    "on_battery": true,
+    "low_power_mode": false
+  },
+  "load_average_1m": 2.23,
+  "python": "3.9.6",
+  "claude_code": "2.1.339",
+  "network": {
+    "source": "networkQuality",
+    "download_mbps": 132.7,
+    "upload_mbps": 100.7,
+    "base_rtt_ms": 11.2,
+    "responsiveness_rpm": 376,
+    "download_flows": 9,
+    "upload_flows": 8
+  },
+  "config": "isolated"
+}
