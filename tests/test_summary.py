@@ -28,10 +28,22 @@ def run(benchmark, api_ms, **overrides):
                 "request_ms": 80,
                 "cli_ttft_ms": 700,
                 "end_ms": 1000,
-                "blocks": [{"result_ms": 900}, {"result_ms": 1300}],
+                "stop_reason": "tool_use",
+                "blocks": [
+                    {"type": "thinking", "max_gap_ms": 4000},
+                    {"type": "tool_use", "max_gap_ms": 120, "result_ms": 900},
+                    {"type": "tool_use", "max_gap_ms": 60, "result_ms": 1300},
+                ],
             },
-            {"request_ms": 1400, "cli_ttft_ms": 900, "end_ms": 2000, "blocks": []},
+            {
+                "request_ms": 1400,
+                "cli_ttft_ms": 900,
+                "end_ms": 2000,
+                "stop_reason": "end_turn",
+                "blocks": [],
+            },
         ],
+        "retries": [{"attempt": 1}],
     }
     return {**record, **overrides}
 
@@ -46,6 +58,15 @@ class MetricTest(unittest.TestCase):
     def test_tool_time_is_the_wait_for_the_last_tool_result_after_each_turn(self):
         self.assertEqual(summary.tool_s(run("tasks", 4000)), 0.3)
 
+    def test_longest_gap_leaves_out_thinking_blocks(self):
+        self.assertEqual(summary.longest_gap_ms(run("tasks", 4000)), 120)
+
+    def test_cut_turns_are_those_with_no_stop_reason(self):
+        record = run("tasks", 4000)
+        record["turns"][1]["stop_reason"] = None
+
+        self.assertEqual(summary.cut_turns(record), 1)
+
 
 class RenderTest(unittest.TestCase):
     def test_stream_row_reports_medians_and_range(self):
@@ -53,7 +74,7 @@ class RenderTest(unittest.TestCase):
 
         report = summary.render("title", {}, records)
 
-        row = "| model-a | high | 3/3 | 80 | 500 | 50.0 | 25 | 2.5 (1.5-4.5) |"
+        row = "| model-a | high | 3/3 | 80 | 500 | 50.0 | 25 | 2.5 (1.5-4.5) | 120 | 3 | 0 |"
         self.assertIn(row, report)
 
     def test_task_row_leaves_failed_sessions_out_of_medians(self):
@@ -61,7 +82,7 @@ class RenderTest(unittest.TestCase):
 
         report = summary.render("title", {}, records)
 
-        row = "| model-a | high | 1/2 | 1/2 | 2.5 (2.5-2.5) | 2.0 | 0.3 | 2 | 800 | 50.0 | 100 | 25 | 0.50 |"
+        row = "| model-a | high | 1/2 | 1/2 | 2.5 (2.5-2.5) | 2.0 | 0.3 | 2 | 800 | 50.0 | 100 | 25 | 0.50 | 120 | 2 | 0 |"
         self.assertIn(row, report)
 
     def test_project_row_reports_share_of_cases_passed(self):
@@ -73,6 +94,15 @@ class RenderTest(unittest.TestCase):
         report = summary.render("title", {}, records)
 
         self.assertIn("| example | model-a | high | 37.5% | 2/2 |", report)
+
+    def test_shows_unrecorded_values_as_not_available(self):
+        old = run("stream", 1000)
+        del old["retries"]
+        old["turns"][0]["blocks"] = []
+
+        report = summary.render("title", {}, [old])
+
+        self.assertIn("| 1.5 (1.5-1.5) | n/a | n/a | 0 |", report)
 
     def test_shows_missing_environment_values_as_unknown(self):
         report = summary.render("title", {"network": None}, [])

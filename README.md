@@ -6,11 +6,13 @@ Records how fast Claude Code is on a given machine, network and model. It drives
 python3 -m bench --label apple-m5-32gb
 ```
 
-This writes `summary.md`, `runs.jsonl` and `environment.json` to `results/<date>_<label>/`. `runs.jsonl` has one line per session with the CLI's own timings and token usage, plus offsets for every turn, content block and tool call. The default is Opus 5.5 and Fable 5.2 at medium and high effort, three runs each: 72 paid sessions. `--help` lists the options.
+This writes `summary.md`, `runs.jsonl` and `environment.json` to `results/<date>_<label>/`. `runs.jsonl` has one line per session with the CLI's own timings and token usage, plus offsets for every turn, content block and tool call, the gaps between streamed chunks and every API retry. The default is Opus 5.5 and Fable 5.2 at medium and high effort, three runs each: 72 paid sessions. `--help` lists the options.
 
 Keep the machine awake until it finishes. A session interrupted by sleep is recorded as `suspended`, and `--resume results/<folder>` reruns every failed or missing session.
 
 Sessions ignore user settings, plugins, hooks and MCP servers unless `--as-configured` is passed. Behind an LLM gateway, export `ANTHROPIC_BASE_URL` and the credential, or pass `--as-configured`.
+
+For Bedrock or Vertex, export the provider variables in the shell, since isolated sessions do not read them from user settings. `environment.json` records the provider, its region and connection timings to the endpoint, never its address. Pass `--provider` and `--region` when a gateway hides them.
 
 | Benchmark | What runs |
 | --- | --- |

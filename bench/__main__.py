@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
-from bench import claude, environment, exercises, projects, stream, summary
+from bench import claude, endpoint, environment, exercises, projects, stream, summary
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / ".cache"
@@ -63,6 +63,12 @@ def _arguments() -> argparse.Namespace:
         action="store_true",
         help="keep user settings, plugins, hooks, MCP",
     )
+    add(
+        "--provider",
+        choices=endpoint.PROVIDERS,
+        help="when a gateway or settings file hides it",
+    )
+    add("--region", help="provider region, when it is not in the environment")
     add("--download-mbps", type=float, help="when the network cannot be measured")
     add("--upload-mbps", type=float)
     return parser.parse_args()
@@ -92,6 +98,8 @@ def _machine(arguments: argparse.Namespace, path: Path) -> dict:
         )
     machine = environment.collect(manual)
     machine["config"] = "as-configured" if arguments.as_configured else "isolated"
+    machine["route"] = endpoint.route(os.environ, arguments.provider, arguments.region)
+    machine["endpoint"] = endpoint.measure(os.environ, machine["route"])
     path.write_text(json.dumps(machine, indent=2) + "\n")
     return machine
 

@@ -121,6 +121,8 @@ class ParseTest(unittest.TestCase):
             "start_ms": 910,
             "end_ms": 940,
             "chunks": 2,
+            "max_gap_ms": 10,
+            "median_gap_ms": 10,
             "result_ms": 1500,
             "failed": False,
         }
@@ -165,3 +167,39 @@ class ParseTest(unittest.TestCase):
         stray = stream({"type": "content_block_delta", "index": 0, "delta": {}})
 
         self.assertEqual(timeline.parse([(10, stray)])["turns"], [])
+
+    def test_records_api_retries_with_a_known_error_category(self):
+        retry = {
+            "type": "system",
+            "subtype": "api_retry",
+            "session_id": "example-session",
+            "attempt": 1,
+            "max_retries": 10,
+            "retry_delay_ms": 2000,
+            "error_status": 429,
+            "error": "rate_limit",
+        }
+        unknown = {**retry, "attempt": 2, "error": "gateway.internal.example refused"}
+
+        retries = timeline.parse([(300, retry), (2400, unknown)])["retries"]
+
+        first = {
+            "at_ms": 300,
+            "attempt": 1,
+            "max_retries": 10,
+            "retry_delay_ms": 2000,
+            "error_status": 429,
+            "error": "rate_limit",
+        }
+        self.assertEqual(
+            retries, [first, {**first, "at_ms": 2400, "attempt": 2, "error": "other"}]
+        )
+
+    def test_keeps_a_turn_that_was_cut_off_by_the_next_one(self):
+        start = stream({"type": "message_start", "message": {"usage": {}}})
+        events = [(100, start), (500, start), (900, stream({"type": "message_stop"}))]
+
+        cut, finished = timeline.parse(events)["turns"]
+
+        self.assertEqual((cut["end_ms"], cut["interrupted"]), (500, True))
+        self.assertNotIn("interrupted", finished)

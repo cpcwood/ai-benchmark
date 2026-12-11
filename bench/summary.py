@@ -8,7 +8,9 @@ LEGEND = (
     "process start to the first API request. Turn first token ms "
     "is the median over every turn in the group. Stream tokens/s is measured after "
     "the first token; elsewhere it is output tokens over Model s. USD is the list "
-    "price the CLI reports."
+    "price the CLI reports. Longest gap ms is the longest wait between streamed "
+    "chunks outside thinking. Retries and Cut turns are totals over all runs: API "
+    "retries the CLI reported and turns that ended with no stop reason."
 )
 
 
@@ -72,6 +74,33 @@ def turn_first_token_ms(records: list[dict]) -> str:
     return f"{median(waits):.0f}" if waits else "n/a"
 
 
+def longest_gap_ms(record: dict) -> int | None:
+    blocks = [block for turn in record["turns"] for block in turn["blocks"]]
+    gaps = [
+        b["max_gap_ms"]
+        for b in blocks
+        if b.get("type") != "thinking" and "max_gap_ms" in b
+    ]
+    return max(gaps) if gaps else None
+
+
+def retries(record: dict) -> int | None:
+    return len(record["retries"]) if "retries" in record else None
+
+
+def cut_turns(record: dict) -> int:
+    return sum(1 for turn in record["turns"] if not turn.get("stop_reason"))
+
+
+def _serving_cells(runs: list[dict]) -> list[str]:
+    good = _successful(runs)
+    return [
+        _mid(good, longest_gap_ms, 0),
+        _total(runs, retries),
+        _total(runs, cut_turns),
+    ]
+
+
 def _stream_row(runs: list[dict]) -> list[str]:
     good = _successful(runs)
     return [
@@ -81,6 +110,7 @@ def _stream_row(runs: list[dict]) -> list[str]:
         _mid(good, stream_rate),
         _mid(good, thinking_share, 0),
         _spread(good, wall_s),
+        *_serving_cells(runs),
     ]
 
 
@@ -107,9 +137,11 @@ def _agent_cells(runs: list[dict]) -> list[str]:
         _mid(good, output_tokens, 0),
         _mid(good, thinking_share, 0),
         f"{mean(r['cli'].get('total_cost_usd') or 0 for r in runs):.2f}",
+        *_serving_cells(runs),
     ]
 
 
+SERVING_COLUMNS = ["Longest gap ms", "Retries", "Cut turns"]
 AGENT_COLUMNS = [
     "Runs",
     "Wall s",
@@ -121,6 +153,7 @@ AGENT_COLUMNS = [
     "Output tokens",
     "Thinking %",
     "USD per run",
+    *SERVING_COLUMNS,
 ]
 STREAM_COLUMNS = [
     "Runs",
@@ -129,6 +162,7 @@ STREAM_COLUMNS = [
     "Tokens/s",
     "Thinking %",
     "Total s",
+    *SERVING_COLUMNS,
 ]
 SESSION = ["Model", "Effort"]
 LAYOUTS = [
@@ -168,9 +202,17 @@ def _successful(records: list[dict]) -> list[dict]:
 
 
 def _mid(records: list[dict], value, digits: int = 1) -> str:
-    if not records:
-        return "n/a"
-    return f"{median(value(record) for record in records):.{digits}f}"
+    values = _known(records, value)
+    return f"{median(values):.{digits}f}" if values else "n/a"
+
+
+def _total(records: list[dict], value) -> str:
+    values = _known(records, value)
+    return str(sum(values)) if values else "n/a"
+
+
+def _known(records: list[dict], value) -> list:
+    return [found for found in map(value, records) if found is not None]
 
 
 def _spread(records: list[dict], value) -> str:

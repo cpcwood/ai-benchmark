@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from statistics import median
+
 DROPPED = object()
 DROPPED_KEYS = {
     "session_id",
@@ -50,11 +52,32 @@ SESSION_COUNTS = [
     "agents",
     "slash_commands",
 ]
+RETRY_FIELDS = [
+    "attempt",
+    "max_retries",
+    "retry_delay_ms",
+    "error_status",
+    "no_response",
+]
+RETRY_ERRORS = {
+    "authentication_failed",
+    "oauth_org_not_allowed",
+    "account_on_hold",
+    "billing_error",
+    "rate_limit",
+    "overloaded",
+    "invalid_request",
+    "model_not_found",
+    "server_error",
+    "max_output_tokens",
+    "cloud_credential_error",
+    "unknown",
+}
 
 
 def parse(events: list[tuple[int, dict]]) -> dict:
     state = {"session": {}, "cli": {}, "turns": [], "open": None, "request_ms": None}
-    state["tool_blocks"] = {}
+    state.update({"retries": [], "tool_blocks": {}, "chunk_times": {}})
     for at_ms, event in events:
         kind = _kind(event)
         handler = HANDLERS.get(kind)
@@ -63,7 +86,7 @@ def parse(events: list[tuple[int, dict]]) -> dict:
         if kind in NEEDS_OPEN_TURN and state["open"] is None:
             continue
         handler(state, at_ms, event)
-    return {key: state[key] for key in ("session", "cli", "turns")}
+    return {key: state[key] for key in ("session", "cli", "turns", "retries")}
 
 
 def sanitize(value: object, key: str = "") -> object:
@@ -100,7 +123,16 @@ def _status(state: dict, at_ms: int, event: dict) -> None:
         state["request_ms"] = at_ms
 
 
+def _retry(state: dict, at_ms: int, event: dict) -> None:
+    numbers = sanitize({key: event[key] for key in RETRY_FIELDS if key in event})
+    error = event.get("error") if event.get("error") in RETRY_ERRORS else "other"
+    state["retries"].append({"at_ms": at_ms, **numbers, "error": error})
+
+
 def _message_start(state: dict, at_ms: int, event: dict) -> None:
+    if state["open"] is not None:
+        cut = {**state["open"], "end_ms": at_ms, "interrupted": True}
+        state["turns"].append(cut)
     state["open"] = {
         "request_ms": state["request_ms"],
         "start_ms": at_ms,
@@ -116,6 +148,7 @@ def _block_start(state: dict, at_ms: int, event: dict) -> None:
     if content.get("type") == "tool_use":
         block["tool"] = _tool_name(content.get("name"))
         state["tool_blocks"][content.get("id")] = block
+    state["chunk_times"][id(block)] = [at_ms]
     state["open"]["blocks"].append(block)
 
 
@@ -128,12 +161,18 @@ def _block_delta(state: dict, at_ms: int, event: dict) -> None:
     block = _block(state, event)
     if block:
         block["chunks"] += 1
+        state["chunk_times"][id(block)].append(at_ms)
 
 
 def _block_stop(state: dict, at_ms: int, event: dict) -> None:
     block = _block(state, event)
     if block:
         block["end_ms"] = at_ms
+        times = state["chunk_times"][id(block)]
+        gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+        if gaps:
+            block["max_gap_ms"] = max(gaps)
+            block["median_gap_ms"] = round(median(gaps))
 
 
 def _block(state: dict, event: dict) -> dict | None:
@@ -185,6 +224,7 @@ NEEDS_OPEN_TURN = {
 HANDLERS = {
     "system_init": _init,
     "system_status": _status,
+    "system_api_retry": _retry,
     "message_start": _message_start,
     "content_block_start": _block_start,
     "content_block_delta": _block_delta,
